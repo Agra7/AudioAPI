@@ -40,92 +40,323 @@ class HealthResponse(BaseModel):
     database: Optional[str] = None
     error: Optional[str] = None
 
-def recognize_single_song_supabase(conn, file_path, duration=20):
-    """Recognizes a single song from a short audio clip using Supabase."""
-    print("--- Single Song Detection (Supabase) ---")
-    result = recognize_from_supabase(conn, file_path, duration=duration)
-    
-    if result:
-        song, score, offset = result
-        position_str = format_time_position(offset)
-        print(f"✅ Match Found: '{song}'")
-        print(f"  Position in song: {position_str} (at {offset:.2f} seconds)")
-        print(f"  Confidence Score: {score}")
-        return {"song": song, "confidence": score, "offset": offset, "position": position_str}
-    else:
-        print("❌ No match found in the database.")
-        return None
-
-def recognize_multiple_songs_supabase(conn, file_path, segment_duration=30, min_confidence=10, overlap=5):
-    """Detects multiple songs in a single audio file using Supabase."""
-    print("--- Multiple Song Detection (Supabase) ---")
-    
+def recognize_multiple_songs_supabase(conn, file_path, segment_duration=20, min_confidence=10, overlap=5):
+    """
+    Optimized for Supabase with memory-efficient processing and multiprocessing.
+    """
     import librosa
+    import time
+    from collections import defaultdict
+    from multiprocessing import Pool
+    
+    start_time = time.time()
+    
+    print("=== Multiple Song Detection (Optimized) ===")
+    
+    # Load audio
     y, sr = librosa.load(file_path, sr=None)
     total_duration = librosa.get_duration(y=y, sr=sr)
     
-    print(f"Analyzing file of duration {total_duration:.2f} seconds...")
+    print(f"Duration: {total_duration:.1f}s | Segments: {segment_duration}s | Overlap: {overlap}s")
     
-    detected_songs = []
+    # PHASE 1: Generate ALL fingerprints (with multiprocessing)
+    print(f"\n[Phase 1] Generating fingerprints (parallel)...")
+    phase1_start = time.time()
+    
+    # Prepare segment arguments for multiprocessing
+    segment_args = []
     current_pos = 0
-    last_detected_song = None
     
     while current_pos < total_duration:
-        result = recognize_from_supabase(conn, file_path, current_pos, segment_duration)
+        remaining = total_duration - current_pos
+        if remaining < 5:
+            break
         
-        if result and result[1] >= min_confidence:
-            song, score, offset = result
-            song_start_in_file = current_pos + offset
-            
-            if last_detected_song and last_detected_song["song"] == song:
-                last_detected_song["end_time"] = current_pos + segment_duration
-                last_detected_song["confidence"] = max(last_detected_song["confidence"], score)
-            else:
-                song_info = {
-                    "song": song,
-                    "start_time": song_start_in_file,
-                    "end_time": current_pos + segment_duration,
-                    "confidence": score
-                }
-                detected_songs.append(song_info)
-                last_detected_song = song_info
-                
-                print(f"Detected '{song}' starting at {format_time_position(song_start_in_file)} (confidence: {score})")
-        
+        actual_duration = min(segment_duration, remaining)
+        segment_args.append((file_path, current_pos, actual_duration))
         current_pos += segment_duration - overlap
-
-    # Merge adjacent segments of the same song
-    merged_detections = []
-    if detected_songs:
-        merged_detections.append(detected_songs[0])
-        for i in range(1, len(detected_songs)):
-            current_song = detected_songs[i]
-            prev_song = merged_detections[-1]
-            if current_song["song"] == prev_song["song"]:
-                prev_song["end_time"] = current_song["end_time"]
-                prev_song["confidence"] = max(prev_song["confidence"], current_song["confidence"])
-            else:
-                merged_detections.append(current_song)
     
-    return merged_detections
+    # Process segments in parallel (use 4 cores, adjust based on your system)
+    with Pool(processes=4) as pool:
+        fps_results = pool.map(process_segment_helper, segment_args)
+    
+    # Build segments list with results
+    segments = []
+    for i, (file_path, pos, dur) in enumerate(segment_args):
+        fps = fps_results[i]
+        if fps:
+            segments.append({
+                'position': pos,
+                'duration': dur,
+                'fingerprints': fps
+            })
+    
+    phase1_time = time.time() - phase1_start
+    print(f"  ✓ Generated fingerprints for {len(segments)} segments in {phase1_time:.1f}s")
+    
+    if not segments:
+        return []
+    
+    # PHASE 2: Single large database query for ALL segments
+    print(f"\n[Phase 2] Querying database (single batch)...")
+    phase2_start = time.time()
+    
+    # Collect ALL hashes from ALL segments
+    all_hashes = set()
+    segment_map = {}  # segment_idx -> {hash -> [times]}
+    
+    for seg_idx, seg in enumerate(segments):
+        segment_map[seg_idx] = defaultdict(list)
+        for fp_hash, fp_time in seg['fingerprints']:
+            hash_str = str(fp_hash)
+            all_hashes.add(hash_str)
+            segment_map[seg_idx][hash_str].append(fp_time)
+    
+    print(f"  Querying {len(all_hashes)} unique hashes...")
+    
+    cursor = conn.cursor()
+    query_hashes = list(all_hashes)
+    sql = """
+        SELECT f."intHash", s."szsongtitle", f."offSetTime"
+        FROM public."CALA_MDM_FINGERPRINTS" AS f
+        JOIN public."cala_mdm_songs" AS s ON s."szsongid" = f."szSongID"
+        WHERE f."intHash"::text = ANY(%s)
+            AND s."bactive" = true
+    """
+    
+    cursor.execute(sql, (query_hashes,))
+    db_matches = cursor.fetchall()
+    cursor.close()
+    
+    phase2_time = time.time() - phase2_start
+    print(f"  ✓ Got {len(db_matches)} matches in {phase2_time:.1f}s")
+    
+    # PHASE 3: Process matches with MEMORY-EFFICIENT approach
+    print(f"\n[Phase 3] Processing matches (memory-efficient)...")
+    phase3_start = time.time()
+    
+    # Build a hash lookup dictionary (more memory efficient than arrays for this case)
+    hash_lookup = defaultdict(list)
+    for db_hash, song_name, db_time in db_matches:
+        hash_lookup[str(db_hash)].append((song_name, float(db_time)))
+    
+    print(f"  Built lookup table with {len(hash_lookup)} unique hashes")
+    
+    # First pass: collect ALL candidate matches across all segments
+    all_candidates = defaultdict(lambda: defaultdict(int))
+    
+    for seg_idx, seg in enumerate(segments):
+        if seg_idx % 5 == 0:
+            print(f"  Processing segment {seg_idx + 1}/{len(segments)}...")
+        
+        hash_to_times = segment_map[seg_idx]
+        segment_matches = defaultdict(int)
+        
+        for hash_str, query_times in hash_to_times.items():
+            # Quick lookup instead of array mask
+            if hash_str not in hash_lookup:
+                continue
+            
+            matches = hash_lookup[hash_str]
+            
+            # Process each query time
+            for qt in query_times:
+                for song_name, db_time in matches:
+                    offset_in_song = db_time - qt
+                    canonical_offset = round(offset_in_song - seg['position'], 1)
+                    segment_matches[(song_name, canonical_offset)] += 1
+        
+        # Add to global consensus
+        for (song, offset), score in segment_matches.items():
+            all_candidates[song][offset] += score
+    
+    # Find the best global offset for each song
+    best_song_offsets = {}
+    MIN_GLOBAL_SCORE = min_confidence * 2
+    
+    for song, offsets in all_candidates.items():
+        if offsets:
+            best_offset = max(offsets.items(), key=lambda x: x[1])
+            if best_offset[1] >= MIN_GLOBAL_SCORE:
+                best_song_offsets[song] = best_offset[0]
+                print(f"  ✓ Global consensus for '{song[:40]}': offset {best_offset[0]:.1f}s (score: {best_offset[1]})")
+    
+    # Second pass: re-evaluate each segment using consensus offset
+    detected_songs = []
+    
+    for seg_idx, seg in enumerate(segments):
+        hash_to_times = segment_map[seg_idx]
+        segment_matches = {}
+        
+        for hash_str, query_times in hash_to_times.items():
+            if hash_str not in hash_lookup:
+                continue
+            
+            matches = hash_lookup[hash_str]
+            
+            for qt in query_times:
+                for song_name, db_time in matches:
+                    if song_name not in best_song_offsets:
+                        continue
+                    
+                    offset_in_song = db_time - qt
+                    canonical_offset = round(offset_in_song - seg['position'], 1)
+                    
+                    if abs(canonical_offset - best_song_offsets[song_name]) < 5:
+                        if song_name not in segment_matches:
+                            segment_matches[song_name] = {
+                                'score': 0,
+                                'earliest': qt,
+                                'latest': qt,
+                                'match_times': []  # Store all match timestamps
+                            }
+                        segment_matches[song_name]['score'] += 1
+                        segment_matches[song_name]['earliest'] = min(segment_matches[song_name]['earliest'], qt)
+                        segment_matches[song_name]['latest'] = max(segment_matches[song_name]['latest'], qt)
+                        segment_matches[song_name]['match_times'].append(qt)
+        
+        if segment_matches:
+            song, match_data = max(segment_matches.items(), key=lambda x: x[1]['score'])
+            
+            if match_data['score'] >= min_confidence:
+                # Collect all match timestamps for boundary clustering
+                match_times = match_data.get('match_times', [])
+                
+                if match_times:
+                    # Sort timestamps
+                    match_times.sort()
+                    
+                    # Find the actual start/end using clustering
+                    # Group matches that are close together (within 2 seconds)
+                    clusters = []
+                    current_cluster = [match_times[0]]
+                    
+                    for t in match_times[1:]:
+                        if t - current_cluster[-1] < 2.0:  # Within 2 seconds
+                            current_cluster.append(t)
+                        else:
+                            clusters.append(current_cluster)
+                            current_cluster = [t]
+                    clusters.append(current_cluster)
+                    
+                    # Find the largest cluster (most continuous matches)
+                    largest_cluster = max(clusters, key=len)
+                    
+                    # Use the cluster boundaries with a small buffer
+                    cluster_start = largest_cluster[0]
+                    cluster_end = largest_cluster[-1]
+                    
+                    # Add small buffer for natural song boundaries (0.5s on each side)
+                    actual_start = seg['position'] + max(0, cluster_start - 0.5)
+                    actual_end = seg['position'] + min(seg['duration'], cluster_end + 0.5)
+                else:
+                    # Fallback to earliest/latest if no match_times
+                    actual_start = seg['position'] + match_data['earliest']
+                    actual_end = seg['position'] + match_data['latest']
+                
+                song_offset = seg['position'] + best_song_offsets[song]
+                
+                detected_songs.append({
+                    'song': song,
+                    'start_time': round(actual_start, 1),
+                    'end_time': round(actual_end, 1),
+                    'song_offset': song_offset,
+                    'confidence': match_data['score']
+                })
+                
+                duration = actual_end - actual_start
+                print(f"  Seg {seg_idx:2d}: Video {actual_start:.0f}-{actual_end:.0f}s ({duration:.1f}s) → Song offset {song_offset:.1f}s (score: {match_data['score']})")
+    
+    phase3_time = time.time() - phase3_start
+    print(f"  ✓ Found {len(detected_songs)} song segments in {phase3_time:.1f}s")
+    
+    # Trim overlapping segments
+    if detected_songs:
+        detected_songs.sort(key=lambda x: x['start_time'])
+        GAP_SECONDS = 0.1
+        
+        for i in range(len(detected_songs) - 1):
+            current = detected_songs[i]
+            next_song = detected_songs[i + 1]
+            
+            if current['end_time'] >= next_song['start_time'] - GAP_SECONDS:
+                old_end = current['end_time']
+                current['end_time'] = round(next_song['start_time'] - GAP_SECONDS, 1)
+                print(f"   Trimmed '{current['song'][:40]}...' from {old_end:.1f}s to {current['end_time']:.1f}s")
+    
+    # PHASE 4: Merge adjacent detections
+    print(f"\n[Phase 4] Merging adjacent detections...")
+    merged = []
+    if detected_songs:
+        sorted_songs = sorted(detected_songs, key=lambda x: x['start_time'])
+        merged.append(sorted_songs[0])
+        
+        for song in sorted_songs[1:]:
+            prev = merged[-1]
+            
+            if song['song'] != prev['song']:
+                merged.append(song)
+                continue
+            
+            time_gap = song['start_time'] - prev['end_time']
+            video_time_diff = song['start_time'] - prev['start_time']
+            song_offset_diff = song.get('song_offset', 0) - prev.get('song_offset', 0)
+            offset_progression_error = abs(song_offset_diff - video_time_diff)
+            
+            should_merge = (time_gap < 30 and offset_progression_error < 15)
+            
+            if should_merge:
+                prev['end_time'] = max(prev['end_time'], song['end_time'])
+                prev['confidence'] = max(prev['confidence'], song['confidence'])
+                print(f"  ↳ Merged: {song['song'][:30]}... (gap: {time_gap:.1f}s)")
+            else:
+                merged.append(song)
+    
+    total_time = time.time() - start_time
+    
+    print(f"\n📊 Performance Summary:")
+    print(f"  • Phase 1 (Fingerprints): {phase1_time:.1f}s")
+    print(f"  • Phase 2 (Database):     {phase2_time:.1f}s")
+    print(f"  • Phase 3 (Processing):   {phase3_time:.1f}s")
+    print(f"  • Total time:             {total_time:.1f}s")
+    print(f"  • Raw detections:         {len(detected_songs)}")
+    print(f"  • After merging:          {len(merged)}")
+    
+    if len(merged) == 0:
+        print("\n⚠️  WARNING: No songs detected above confidence threshold")
+        print(f"   Try lowering min_confidence (current: {min_confidence})")
+    
+    return merged
+
+
+# Helper function for multiprocessing (must be at module level)
+def process_segment_helper(args):
+    """
+    Helper function for multiprocessing.
+    Must be defined at module level (not inside a class or function).
+    """
+    file_path, start_time, duration = args
+    from SearchMultipleSongCloud import fingerprint_song
+    return fingerprint_song(file_path, start_time, duration)
 
 @app.post("/recognize", response_model=RecognitionResponse)
 async def recognize(
     audio_file: UploadFile = File(..., description="Audio file to recognize"),
     mode: str = Form(default="single", description="Recognition mode: 'single' or 'multiple'"),
-    segment_duration: int = Form(default=30, description="Duration of each segment for multiple song detection"),
-    min_confidence: int = Form(default=5, description="Minimum confidence score for detection"),
-    overlap: int = Form(default=5, description="Overlap between segments in seconds")
+    segment_duration: int = Form(default=20, description="Duration of each segment for multiple song detection"),  # REDUCED from 30
+    min_confidence: int = Form(default=100, description="Minimum confidence score for detection"),  # INCREASED from 5
+    overlap: int = Form(default=5, description="Overlap between segments in seconds")  # REDUCED from 5
 ):
     """
     Recognize songs from an uploaded audio file.
-    
-    - **audio_file**: The audio file to analyze
-    - **mode**: 'single' for single song detection, 'multiple' for multiple songs
-    - **segment_duration**: Duration of each segment for analysis (multiple mode only)
-    - **min_confidence**: Minimum confidence score to consider a match valid
-    - **overlap**: Overlap between segments in seconds (multiple mode only)
     """
+    
+    # Validate parameters BEFORE processing
+    if segment_duration <= overlap:
+        raise HTTPException(status_code=400, detail="segment_duration must be greater than overlap")
+    
+    if segment_duration > 60:
+        raise HTTPException(status_code=400, detail="segment_duration too large (max 60 seconds)")
     
     # Validate file
     if not audio_file.filename:
@@ -145,6 +376,7 @@ async def recognize(
         raise HTTPException(status_code=500, detail="Database connection failed")
 
     # Save the uploaded file to a temporary location
+    temp_path = None
     try:
         temp_dir = tempfile.gettempdir()
         temp_path = os.path.join(temp_dir, audio_file.filename)
@@ -156,10 +388,19 @@ async def recognize(
 
         results = None
         if mode == "single":
-            result = recognize_single_song_supabase(conn, temp_path)
+            result = recognize_single_song_supabase(conn, temp_path, min_confidence=min_confidence/20)
             if result:
                 results = [result]
         elif mode == "multiple":
+            # Check audio duration first
+            import librosa
+            y, sr = librosa.load(temp_path, sr=None)
+            duration = librosa.get_duration(y=y, sr=sr)
+            
+            # Limit to 10 minutes to prevent memory issues
+            # if duration > 1800:
+            #   raise HTTPException(status_code=400, detail="Audio too long (max 30 minutes for multiple mode)")
+            
             results = recognize_multiple_songs_supabase(
                 conn,
                 temp_path,
@@ -167,12 +408,10 @@ async def recognize(
                 min_confidence=min_confidence,
                 overlap=overlap
             )
+            
         else:
             raise HTTPException(status_code=400, detail="Invalid mode. Use 'single' or 'multiple'")
         
-        # Clean up the temporary file
-        os.remove(temp_path)
-
         # Format the results for JSON output
         formatted_results = []
         if results:
@@ -202,8 +441,16 @@ async def recognize(
         raise
     except Exception as e:
         print(f"Error during recognition: {e}")
+        import traceback
+        traceback.print_exc()
         raise HTTPException(status_code=500, detail=str(e))
     finally:
+        # Always clean up the temporary file
+        if temp_path and os.path.exists(temp_path):
+            try:
+                os.remove(temp_path)
+            except:
+                pass
         # Always close the database connection
         if conn:
             conn.close()
@@ -235,6 +482,115 @@ async def root():
             "/redoc": "GET - API documentation (ReDoc)"
         }
     }
+
+@app.post("/add_song")
+async def add_song(
+    audio_file: UploadFile = File(..., description="Audio file to add to database"),
+    song_title: str = Form(..., description="Title of the song"),
+    artist: str = Form(default="", description="Artist name (optional)")
+):
+    """
+    Add a new song to the database by generating and storing its fingerprints.
+    """
+    import uuid
+    from datetime import date
+    from SearchMultipleSongCloud import fingerprint_song
+    
+    # Validate file
+    if not audio_file.filename:
+        raise HTTPException(status_code=400, detail="No file provided")
+    
+    # Establish database connection
+    conn = connect_to_db()
+    if not conn:
+        raise HTTPException(status_code=500, detail="Database connection failed")
+    
+    try:
+        # Save uploaded file temporarily
+        temp_dir = tempfile.gettempdir()
+        temp_path = os.path.join(temp_dir, audio_file.filename)
+        
+        with open(temp_path, "wb") as temp_file:
+            content = await audio_file.read()
+            temp_file.write(content)
+        
+        # Generate fingerprints
+        print(f"Generating fingerprints for: {song_title}")
+        fingerprints = fingerprint_song(temp_path)
+        
+        if not fingerprints:
+            os.remove(temp_path)
+            raise HTTPException(status_code=400, detail="Could not generate fingerprints from audio file")
+        
+        # Generate unique song ID
+        song_id = str(uuid.uuid4())
+        
+        # Combine title and artist
+        full_title = f"{artist} - {song_title}" if artist else song_title
+        
+        # Get current date
+        current_date = date.today()
+        
+        # Insert song into database
+        cursor = conn.cursor()
+        
+        # Insert song record WITH all required fields
+        cursor.execute(
+            """
+            INSERT INTO cala_mdm_songs 
+            (szsongid, szsongtitle, szcomposerid, szperformerid, bactive, szcreatedby, dtmcreated, dtmupdated)
+            VALUES (%s, %s, %s, %s, %s, %s, %s, %s)
+            """,
+            (
+                song_id,                    # szsongid
+                full_title,                 # szsongtitle
+                artist if artist else '',   # szcomposerid
+                '',                         # szperformerid (empty)
+                True,                       # bactive (set to True/active)
+                'system',                   # szcreatedby
+                current_date,               # dtmcreated
+                current_date                # dtmupdated
+            )
+        )
+        
+        # Insert fingerprints in batch
+        fingerprint_data = [
+            (str(fp_hash), song_id, float(timestamp))
+            for fp_hash, timestamp in fingerprints
+        ]
+        
+        from psycopg2.extras import execute_values
+        execute_values(
+            cursor,
+            """
+            INSERT INTO "CALA_MDM_FINGERPRINTS" ("intHash", "szSongID", "offSetTime")
+            VALUES %s
+            """,
+            fingerprint_data
+        )
+        
+        conn.commit()
+        cursor.close()
+        
+        # Clean up temp file
+        os.remove(temp_path)
+        
+        return {
+            "success": True,
+            "message": f"Successfully added '{full_title}' to database",
+            "song_id": song_id,
+            "fingerprints_count": len(fingerprints)
+        }
+        
+    except HTTPException:
+        raise
+    except Exception as e:
+        print(f"Error adding song: {e}")
+        conn.rollback()
+        raise HTTPException(status_code=500, detail=str(e))
+    finally:
+        if conn:
+            conn.close()
 
 if __name__ == "__main__":
     import uvicorn
