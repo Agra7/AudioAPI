@@ -40,6 +40,23 @@ class HealthResponse(BaseModel):
     database: Optional[str] = None
     error: Optional[str] = None
 
+
+def recognize_single_song_supabase(conn, file_path, min_confidence=5):
+    result = recognize_from_supabase(conn, file_path)
+    if not result:
+        return None
+
+    song_name, confidence, offset = result
+    if confidence < min_confidence:
+        return None
+
+    return {
+        "song": song_name,
+        "position": format_time_position(offset),
+        "offset": offset,
+        "confidence": float(confidence),
+    }
+
 def recognize_multiple_songs_supabase(conn, file_path, segment_duration=20, min_confidence=10, overlap=5):
     """
     Optimized for Supabase with memory-efficient processing and multiprocessing.
