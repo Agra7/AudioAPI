@@ -71,7 +71,7 @@ def recognize_multiple_songs_supabase(conn, file_path, segment_duration=20, min_
     import librosa
     import time
     from collections import defaultdict
-    from multiprocessing import Pool
+    import multiprocessing
     
     start_time = time.time()
     
@@ -100,8 +100,10 @@ def recognize_multiple_songs_supabase(conn, file_path, segment_duration=20, min_
         segment_args.append((file_path, current_pos, actual_duration))
         current_pos += segment_duration - overlap
     
-    # Process segments in parallel (use 4 cores, adjust based on your system)
-    with Pool(processes=4) as pool:
+    # Process segments in parallel (use 4 cores, adjust based on your system).
+    # "spawn" starts fresh processes, as Windows always does: on Linux the default
+    # copies the running API, which can hang once Whisper has used the GPU.
+    with multiprocessing.get_context("spawn").Pool(processes=4) as pool:
         fps_results = pool.map(process_segment_helper, segment_args)
     
     # Build segments list with results
