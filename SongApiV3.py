@@ -521,7 +521,25 @@ def save_upload(audio_file):
         shutil.copyfileobj(audio_file.file, temp_file)
         return temp_file.name
 
-# A plain function (not async) so the API stays responsive while it runs.
+# These two are plain functions (not async) so the API stays responsive while they run.
+@app.post("/remove_dialog")
+def remove_dialog(audio_file: UploadFile = File(..., description="Audio file with speech over music")):
+    """Return the music of the audio as MP3, without dialogue and sound effects."""
+    from fastapi.responses import FileResponse
+    from starlette.background import BackgroundTask
+
+    temp_path = save_upload(audio_file)
+    try:
+        music_path = lyric_detection.remove_dialog(temp_path)
+    except lyric_detection.LyricDetectionUnavailable as e:
+        raise HTTPException(status_code=501, detail=str(e))
+    except Exception as e:
+        print(f"Error removing dialogue: {e}")
+        raise HTTPException(status_code=500, detail=str(e))
+    finally:
+        os.remove(temp_path)
+    return FileResponse(music_path, media_type="audio/mpeg", background=BackgroundTask(os.remove, music_path))
+
 @app.post("/recognize_lyrics")
 def recognize_lyrics(
     audio_file: UploadFile = File(..., description="Audio file to recognize"),
@@ -587,6 +605,7 @@ async def root():
         "endpoints": {
             "/recognize": "POST - Upload audio file for song recognition",
             "/recognize_lyrics": "POST - Recognize songs by their sung lyrics",
+            "/remove_dialog": "POST - Return the music of an audio file without the dialogue (MP3)",
             "/add_song": "POST - Add a song (and optionally its lyrics) to the database",
             "/lyrics/search": "GET - Search reference lyrics by title and artist",
             "/health": "GET - Check API health status",

@@ -1,4 +1,4 @@
-"""Lyric detection: transcription and matching with stored lyrics.
+"""Lyric detection: optional dialogue removal, transcription, and matching with stored lyrics.
 
 The AI packages (requirements-lyrics.txt) are imported only when first used, so the
 fingerprint API keeps working on a machine without them.
@@ -8,8 +8,10 @@ Settings (environment variables, all optional):
   LYRICS_MODEL        Whisper model name  (default small)
   LYRICS_CPU_THREADS  threads on CPU      (default 4; more was slower in our tests)
 """
+import hashlib
 import os
 import re
+import tempfile
 import threading
 import unicodedata
 
@@ -22,6 +24,16 @@ MIN_LINES = 3         # wrong songs matched at most 2 lines in our tests
 SURE_LINES = 5        # fewer than this is reported as "check"
 MAX_GAP = 60          # seconds without a matching line before it counts as a new occurrence
 WINDOW_CHARS = 200    # size of the sliding text window lines are compared with
+
+DIALOG_MODEL = "97d170e1-dbb4db15.th"
+DIALOG_MODEL_URL = (
+    "https://github.com/ZFTurbo/MVSEP-CDX23-Cinematic-Sound-Demixing/releases/download/v.1.0.0/" + DIALOG_MODEL
+)
+DIALOG_MODEL_SHA256 = "dbb4db154df7e45a5cb72d1659c48937e757f6d6b0eef8ca4199e6e38f8d8f37"
+DIALOG_MODEL_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "models", DIALOG_MODEL)
+DIALOG_SR = 44100
+CHUNK_SECONDS = 120   # long audio is processed in pieces to keep memory use flat
+CONTEXT_SECONDS = 5   # extra audio on both sides of a piece, so the joins are inaudible
 
 WHISPER_SR = 16000
 WINDOW_SECONDS = 30   # Whisper's own window length
@@ -100,6 +112,124 @@ def _whisper(device):
             cpu_threads=int(os.getenv("LYRICS_CPU_THREADS", "4")),
         )
     return _models[key]
+
+
+def _sha256(path):
+    digest = hashlib.sha256()
+    with open(path, "rb") as f:
+        for block in iter(lambda: f.read(1 << 20), b""):
+            digest.update(block)
+    return digest.hexdigest()
+
+
+def _dialog_model_file():
+    """Path of the dialogue model; downloaded once (54 MB) and checked before every load."""
+    if not os.path.exists(DIALOG_MODEL_PATH):
+        import requests
+
+        os.makedirs(os.path.dirname(DIALOG_MODEL_PATH), exist_ok=True)
+        partial = DIALOG_MODEL_PATH + ".part"
+        print("Downloading dialogue removal model (54 MB)...")
+        with requests.get(DIALOG_MODEL_URL, stream=True, timeout=60) as response:
+            response.raise_for_status()
+            with open(partial, "wb") as f:
+                for block in response.iter_content(1 << 20):
+                    f.write(block)
+        os.replace(partial, DIALOG_MODEL_PATH)
+
+    # The file is a Python pickle, which can run code when loaded: only accept the known one.
+    if _sha256(DIALOG_MODEL_PATH) != DIALOG_MODEL_SHA256:
+        raise RuntimeError(f"{DIALOG_MODEL_PATH} is damaged or not the expected file. Delete it and try again.")
+    return DIALOG_MODEL_PATH
+
+
+def _dialog(device):
+    key = ("dialog", device)
+    if key not in _models:
+        try:
+            from demucs.states import load_model
+        except ImportError as e:
+            raise LyricDetectionUnavailable("Run: pip install -r requirements-lyrics.txt") from e
+        _models[key] = load_model(_dialog_model_file()).to(device).eval()
+    return _models[key]
+
+
+# ---------------------------------------------------------------- dialogue removal
+
+def remove_dialog(path):
+    """Write the music of the audio file, without speech and effects, to a new MP3 and return its path."""
+    return _run(lambda device: _remove_dialog(path, device))
+
+
+def _remove_dialog(path, device):
+    import soundfile as sf
+    import torch
+    from demucs.apply import apply_model
+
+    model = _dialog(device)
+    temp = []
+
+    def temp_file(suffix):
+        handle, name = tempfile.mkstemp(suffix=suffix)
+        os.close(handle)
+        temp.append(name)
+        return name
+
+    output = None
+    try:
+        if sf.info(path).samplerate != DIALOG_SR:
+            import librosa
+
+            y, _ = librosa.load(path, sr=DIALOG_SR, mono=False)
+            path = temp_file(".wav")
+            sf.write(path, y.T, DIALOG_SR)
+
+        music_wav = temp_file(".wav")
+        peak = 0.0
+        body, context = CHUNK_SECONDS * DIALOG_SR, CONTEXT_SECONDS * DIALOG_SR
+
+        with sf.SoundFile(path) as source, \
+                sf.SoundFile(music_wav, "w", DIALOG_SR, 1, subtype="FLOAT") as target:
+            def read(frames):
+                data = source.read(frames, dtype="float32", always_2d=True)
+                return np.repeat(data, 2, axis=1) if data.shape[1] == 1 else data[:, :2]
+
+            before = np.zeros((0, 2), dtype="float32")
+            current = read(body + context)
+            while len(current):
+                piece = np.concatenate([before, current])
+                with torch.no_grad():
+                    stems = apply_model(
+                        model, torch.from_numpy(piece.T.copy())[None].to(device), shifts=0, overlap=0.25
+                    )[0]
+                # Stems are: music, effects, dialogue.
+                music = stems[0].mean(dim=0).cpu().numpy()[len(before):len(before) + min(body, len(current))]
+                peak = max(peak, float(np.abs(music).max()))
+                target.write(music)
+
+                if len(current) <= body:
+                    break
+                before = current[body - context:body]
+                current = np.concatenate([current[body:], read(body)])
+
+        # Quiet background music is amplified to normal loudness.
+        gain = 0.9 / max(peak, 1e-4)
+        handle, output = tempfile.mkstemp(suffix=".mp3")
+        os.close(handle)
+        with sf.SoundFile(output, "w", DIALOG_SR, 1, format="MP3") as target:
+            for block in sf.blocks(music_wav, blocksize=body, dtype="float32"):
+                target.write(block * gain)
+        return output
+    except BaseException:
+        if output and os.path.exists(output):
+            os.remove(output)
+        raise
+    finally:
+        for name in temp:
+            if os.path.exists(name):
+                os.remove(name)
+        if device == "cuda":
+            torch.cuda.empty_cache()
 
 
 # ---------------------------------------------------------------- transcription
