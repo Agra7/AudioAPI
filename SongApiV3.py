@@ -1,4 +1,5 @@
 import os
+import sys
 import tempfile
 import json
 from fastapi import FastAPI, File, UploadFile, Form, HTTPException
@@ -9,11 +10,17 @@ from dotenv import load_dotenv
 from typing import Optional, List
 from pydantic import BaseModel
 
+# Progress messages contain symbols that a redirected Windows console cannot encode
+if hasattr(sys.stdout, "reconfigure"):
+    sys.stdout.reconfigure(errors="replace")
+
 # Load environment variables
 load_dotenv()
 
 # Assume your combined code is in a file named 'song_recognizer.py'
 from SearchMultipleSongCloud import connect_to_db, recognize_from_supabase, format_time_position
+from lyrics import find_duplicate_song, guess_language, insert_lyrics, search_lyrics
+import lyric_detection
 
 app = FastAPI(title="Song Recognition API", description="API for recognizing songs from audio files")
 
@@ -137,7 +144,7 @@ def recognize_multiple_songs_supabase(conn, file_path, segment_duration=20, min_
         SELECT f."intHash", s."szsongtitle", f."offSetTime"
         FROM public."CALA_MDM_FINGERPRINTS" AS f
         JOIN public."cala_mdm_songs" AS s ON s."szsongid" = f."szSongID"
-        WHERE f."intHash"::text = ANY(%s)
+        WHERE f."intHash" = ANY(%s::bigint[])
             AND s."bactive" = true
     """
     
@@ -161,6 +168,7 @@ def recognize_multiple_songs_supabase(conn, file_path, segment_duration=20, min_
     
     # First pass: collect ALL candidate matches across all segments
     all_candidates = defaultdict(lambda: defaultdict(int))
+    segment_peaks = defaultdict(list)  # song -> [(offset, score)], the best offset in each segment
     
     for seg_idx, seg in enumerate(segments):
         if seg_idx % 5 == 0:
@@ -186,17 +194,44 @@ def recognize_multiple_songs_supabase(conn, file_path, segment_duration=20, min_
         # Add to global consensus
         for (song, offset), score in segment_matches.items():
             all_candidates[song][offset] += score
+        
+        best_in_segment = {}
+        for (song, offset), score in segment_matches.items():
+            if song not in best_in_segment or score > best_in_segment[song][1]:
+                best_in_segment[song] = (offset, score)
+        for song, (offset, _) in best_in_segment.items():
+            score = sum(segment_matches.get((song, round(offset + step / 10, 1)), 0) for step in range(-2, 3))
+            segment_peaks[song].append((offset, score))
     
-    # Find the best global offset for each song
-    best_song_offsets = {}
+    # Find the offsets of each song. A song that is played again later in the video
+    # has a different offset there, so one song can have several.
+    song_offsets = defaultdict(list)
     MIN_GLOBAL_SCORE = min_confidence * 2
+    OFFSET_TOLERANCE = 5
     
     for song, offsets in all_candidates.items():
         if offsets:
             best_offset = max(offsets.items(), key=lambda x: x[1])
             if best_offset[1] >= MIN_GLOBAL_SCORE:
-                best_song_offsets[song] = best_offset[0]
+                song_offsets[song].append(best_offset[0])
                 print(f"  ✓ Global consensus for '{song[:40]}': offset {best_offset[0]:.1f}s (score: {best_offset[1]})")
+    
+    for song, peaks in segment_peaks.items():
+        for offset, _ in sorted(peaks, key=lambda x: x[1], reverse=True):
+            if any(abs(offset - known) < OFFSET_TOLERANCE for known in song_offsets.get(song, ())):
+                continue
+            # Random matches do not agree on one offset, so their score stays far below the minimum
+            score = sum(s for o, s in peaks if abs(o - offset) <= 1)
+            if score >= min_confidence:
+                song_offsets[song].append(offset)
+                print(f"  ✓ Also played: '{song[:40]}': offset {offset:.1f}s (score: {score})")
+    
+    # Offsets by whole second, so that each match is compared only with the offsets near it
+    nearby_offsets = defaultdict(list)
+    for song, offsets in song_offsets.items():
+        for offset in offsets:
+            for second in range(int(offset) - OFFSET_TOLERANCE - 1, int(offset) + OFFSET_TOLERANCE + 2):
+                nearby_offsets[(song, second)].append(offset)
     
     # Second pass: re-evaluate each segment using consensus offset
     detected_songs = []
@@ -213,27 +248,31 @@ def recognize_multiple_songs_supabase(conn, file_path, segment_duration=20, min_
             
             for qt in query_times:
                 for song_name, db_time in matches:
-                    if song_name not in best_song_offsets:
+                    if song_name not in song_offsets:
                         continue
                     
                     offset_in_song = db_time - qt
                     canonical_offset = round(offset_in_song - seg['position'], 1)
                     
-                    if abs(canonical_offset - best_song_offsets[song_name]) < 5:
-                        if song_name not in segment_matches:
-                            segment_matches[song_name] = {
+                    for offset in nearby_offsets.get((song_name, int(canonical_offset)), ()):
+                        if abs(canonical_offset - offset) >= OFFSET_TOLERANCE:
+                            continue
+                        
+                        key = (song_name, offset)
+                        if key not in segment_matches:
+                            segment_matches[key] = {
                                 'score': 0,
                                 'earliest': qt,
                                 'latest': qt,
                                 'match_times': []  # Store all match timestamps
                             }
-                        segment_matches[song_name]['score'] += 1
-                        segment_matches[song_name]['earliest'] = min(segment_matches[song_name]['earliest'], qt)
-                        segment_matches[song_name]['latest'] = max(segment_matches[song_name]['latest'], qt)
-                        segment_matches[song_name]['match_times'].append(qt)
+                        segment_matches[key]['score'] += 1
+                        segment_matches[key]['earliest'] = min(segment_matches[key]['earliest'], qt)
+                        segment_matches[key]['latest'] = max(segment_matches[key]['latest'], qt)
+                        segment_matches[key]['match_times'].append(qt)
         
         if segment_matches:
-            song, match_data = max(segment_matches.items(), key=lambda x: x[1]['score'])
+            (song, offset), match_data = max(segment_matches.items(), key=lambda x: x[1]['score'])
             
             if match_data['score'] >= min_confidence:
                 # Collect all match timestamps for boundary clustering
@@ -271,7 +310,7 @@ def recognize_multiple_songs_supabase(conn, file_path, segment_duration=20, min_
                     actual_start = seg['position'] + match_data['earliest']
                     actual_end = seg['position'] + match_data['latest']
                 
-                song_offset = seg['position'] + best_song_offsets[song]
+                song_offset = seg['position'] + offset
                 
                 detected_songs.append({
                     'song': song,
@@ -320,7 +359,8 @@ def recognize_multiple_songs_supabase(conn, file_path, segment_duration=20, min_
             song_offset_diff = song.get('song_offset', 0) - prev.get('song_offset', 0)
             offset_progression_error = abs(song_offset_diff - video_time_diff)
             
-            should_merge = (time_gap < 30 and offset_progression_error < 15)
+            # Without a pause it is one playback, even if the video jumps to another part of the song
+            should_merge = time_gap < 2 or (time_gap < 30 and offset_progression_error < 15)
             
             if should_merge:
                 prev['end_time'] = max(prev['end_time'], song['end_time'])
@@ -472,6 +512,58 @@ async def recognize(
         if conn:
             conn.close()
 
+def save_upload(audio_file):
+    """Copy an uploaded file to a uniquely named temporary file and return its path."""
+    import shutil
+
+    suffix = os.path.splitext(audio_file.filename or "")[1]
+    with tempfile.NamedTemporaryFile(delete=False, suffix=suffix) as temp_file:
+        shutil.copyfileobj(audio_file.file, temp_file)
+        return temp_file.name
+
+# A plain function (not async) so the API stays responsive while it runs.
+@app.post("/recognize_lyrics")
+def recognize_lyrics(
+    audio_file: UploadFile = File(..., description="Audio file to recognize"),
+    language: str = Form(default="id", description="Language of the songs: id, en or both (both takes twice as long)")
+):
+    """Recognize songs by comparing the sung words with the stored lyrics."""
+    import time
+
+    if language not in lyric_detection.LANGUAGES:
+        raise HTTPException(status_code=400, detail="language must be id, en or both")
+
+    conn = connect_to_db()
+    if not conn:
+        raise HTTPException(status_code=500, detail="Database connection failed")
+    try:
+        songs = lyric_detection.load_songs(conn)
+    finally:
+        conn.close()
+
+    started = time.time()
+    temp_path = save_upload(audio_file)
+    try:
+        results, transcripts = lyric_detection.detect(temp_path, songs, language)
+    except lyric_detection.LyricDetectionUnavailable as e:
+        raise HTTPException(status_code=501, detail=str(e))
+    except Exception as e:
+        print(f"Error during lyric recognition: {e}")
+        raise HTTPException(status_code=500, detail=str(e))
+    finally:
+        os.remove(temp_path)
+
+    for result in results:
+        result["position"] = (
+            f"{format_time_position(result['start_time'])} - {format_time_position(result['end_time'])}"
+        )
+    return {
+        "results": results,
+        "transcripts": transcripts,
+        "songs_with_lyrics": len(songs),
+        "seconds": round(time.time() - started, 1)
+    }
+
 @app.get("/health", response_model=HealthResponse)
 async def health_check():
     """Health check endpoint to verify the API is running"""
@@ -494,20 +586,42 @@ async def root():
         "version": "1.0.0",
         "endpoints": {
             "/recognize": "POST - Upload audio file for song recognition",
+            "/recognize_lyrics": "POST - Recognize songs by their sung lyrics",
+            "/add_song": "POST - Add a song (and optionally its lyrics) to the database",
+            "/lyrics/search": "GET - Search reference lyrics by title and artist",
             "/health": "GET - Check API health status",
             "/docs": "GET - API documentation (Swagger UI)",
             "/redoc": "GET - API documentation (ReDoc)"
         }
     }
 
+@app.get("/lyrics/search")
+def lyrics_search(title: str, artist: str = "", duration: Optional[float] = None):
+    """Search reference lyrics on LRCLIB. Best match first."""
+    import requests
+
+    if not title.strip():
+        raise HTTPException(status_code=400, detail="title is required")
+    try:
+        return {"results": search_lyrics(title.strip(), artist.strip(), duration)}
+    except requests.RequestException as e:
+        raise HTTPException(status_code=502, detail=f"Lyrics service unavailable: {e}")
+
 @app.post("/add_song")
 async def add_song(
     audio_file: UploadFile = File(..., description="Audio file to add to database"),
     song_title: str = Form(..., description="Title of the song"),
-    artist: str = Form(default="", description="Artist name (optional)")
+    artist: str = Form(default="", description="Artist name (optional)"),
+    lyrics: str = Form(default="", description="Reference lyrics (optional)"),
+    synced_lyrics: str = Form(default="", description="Lyrics with timestamps in LRC format (optional)"),
+    language: str = Form(default="", description="Lyrics language, e.g. id / en / ja; guessed when empty"),
+    instrumental: bool = Form(default=False, description="True when the song has no vocals"),
+    lyrics_source: str = Form(default="", description="Where the lyrics came from"),
+    allow_duplicate: bool = Form(default=False, description="Add even if the same title and artist exist")
 ):
     """
     Add a new song to the database by generating and storing its fingerprints.
+    Lyrics, when given, are stored in the same transaction.
     """
     import uuid
     from datetime import date
@@ -522,12 +636,17 @@ async def add_song(
     if not conn:
         raise HTTPException(status_code=500, detail="Database connection failed")
     
+    temp_path = None
     try:
+        if not allow_duplicate:
+            duplicate = find_duplicate_song(conn, song_title, artist)
+            if duplicate:
+                raise HTTPException(status_code=409, detail=f"Song already exists: '{duplicate[1]}'")
+
         # Save uploaded file temporarily
-        temp_dir = tempfile.gettempdir()
-        temp_path = os.path.join(temp_dir, audio_file.filename)
-        
-        with open(temp_path, "wb") as temp_file:
+        suffix = os.path.splitext(audio_file.filename)[1]
+        with tempfile.NamedTemporaryFile(delete=False, suffix=suffix) as temp_file:
+            temp_path = temp_file.name
             content = await audio_file.read()
             temp_file.write(content)
         
@@ -536,7 +655,6 @@ async def add_song(
         fingerprints = fingerprint_song(temp_path)
         
         if not fingerprints:
-            os.remove(temp_path)
             raise HTTPException(status_code=400, detail="Could not generate fingerprints from audio file")
         
         # Generate unique song ID
@@ -586,17 +704,28 @@ async def add_song(
             fingerprint_data
         )
         
+        lyrics = lyrics.strip()
+        has_lyrics = bool(lyrics) or instrumental
+        if has_lyrics:
+            insert_lyrics(
+                cursor,
+                song_id,
+                "" if instrumental else lyrics,
+                "" if instrumental else synced_lyrics.strip(),
+                language or guess_language(lyrics),
+                instrumental,
+                lyrics_source
+            )
+        
         conn.commit()
         cursor.close()
-        
-        # Clean up temp file
-        os.remove(temp_path)
         
         return {
             "success": True,
             "message": f"Successfully added '{full_title}' to database",
             "song_id": song_id,
-            "fingerprints_count": len(fingerprints)
+            "fingerprints_count": len(fingerprints),
+            "lyrics_saved": has_lyrics
         }
         
     except HTTPException:
@@ -606,6 +735,8 @@ async def add_song(
         conn.rollback()
         raise HTTPException(status_code=500, detail=str(e))
     finally:
+        if temp_path and os.path.exists(temp_path):
+            os.remove(temp_path)
         if conn:
             conn.close()
 
