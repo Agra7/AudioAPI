@@ -197,11 +197,16 @@ def format_time_position(seconds):
 
 
 if __name__ == "__main__":
+    # Manual check: python SearchMultipleSongCloud.py path/to/audio.mp3
+    import sys
+    if len(sys.argv) != 2:
+        sys.exit("Usage: python SearchMultipleSongCloud.py path/to/audio.mp3")
+
     db_connection = connect_to_db()
 
     if db_connection:
         try:
-            query_audio_file = "C:/Users/USER/Downloads/TV WORLD (DELTARUNE Chapter 34 Soundtrack) - Toby Fox.mp3"
+            query_audio_file = sys.argv[1]
             result = recognize_from_supabase(db_connection, query_audio_file, duration=100)
 
             if result:

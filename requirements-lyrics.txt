@@ -1,6 +1,9 @@
 # Optional: needed only for lyric detection and dialogue removal.
 #   pip install -r requirements-lyrics.txt
-# Server without an NVIDIA GPU: remove the line below to get the smaller CPU build on Windows.
+# Server without an NVIDIA GPU (Windows or Linux): install the smaller CPU build of
+# PyTorch first, then this file; pip keeps the torch that is already installed:
+#   pip install torch==2.8.0 torchaudio==2.8.0 --index-url https://download.pytorch.org/whl/cpu
+#   pip install -r requirements-lyrics.txt
 --extra-index-url https://download.pytorch.org/whl/cu128
 torch==2.8.0
 torchaudio==2.8.0

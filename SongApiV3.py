@@ -3,7 +3,6 @@ import sys
 import tempfile
 import json
 from fastapi import FastAPI, File, UploadFile, Form, HTTPException
-from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 import psycopg2
 from dotenv import load_dotenv
@@ -24,14 +23,16 @@ import lyric_detection
 
 app = FastAPI(title="Song Recognition API", description="API for recognizing songs from audio files")
 
-# Enable CORS
-app.add_middleware(
-    CORSMiddleware,
-    allow_origins=["*"],  # Configure this according to your needs
-    allow_credentials=True,
-    allow_methods=["*"],
-    allow_headers=["*"],
-)
+# No CORS: browsers never call this API directly. The dashboard calls it from the
+# server, so it only needs to listen on 127.0.0.1 (see API_HOST at the bottom).
+
+# Largest audio file /recognize accepts. Videos become 192 kbps MP3 (about 1.4 MB a
+# minute), so 500 MB is about 6 hours of audio.
+MAX_AUDIO_MB = int(os.getenv("MAX_AUDIO_MB", "500"))
+
+# Processes that fingerprint one video at the same time. Each queue worker uses this
+# many, so keep (queue workers x this) at or below the server's vCPU count.
+FINGERPRINT_PROCESSES = int(os.getenv("FINGERPRINT_PROCESSES", "4"))
 
 # Response models
 class SingleSongResult(BaseModel):
@@ -100,10 +101,10 @@ def recognize_multiple_songs_supabase(conn, file_path, segment_duration=20, min_
         segment_args.append((file_path, current_pos, actual_duration))
         current_pos += segment_duration - overlap
     
-    # Process segments in parallel (use 4 cores, adjust based on your system).
+    # Process segments in parallel (FINGERPRINT_PROCESSES, 4 by default).
     # "spawn" starts fresh processes, as Windows always does: on Linux the default
     # copies the running API, which can hang once Whisper has used the GPU.
-    with multiprocessing.get_context("spawn").Pool(processes=4) as pool:
+    with multiprocessing.get_context("spawn").Pool(processes=FINGERPRINT_PROCESSES) as pool:
         fps_results = pool.map(process_segment_helper, segment_args)
     
     # Build segments list with results
@@ -421,13 +422,10 @@ async def recognize(
     if not audio_file.filename:
         raise HTTPException(status_code=400, detail="No selected file")
     
-    # Check file size (100MB limit)
+    # Check file size
     content = await audio_file.read()
-    if len(content) > 100 * 1024 * 1024:
-        raise HTTPException(status_code=413, detail="File too large. Maximum size is 100MB")
-    
-    # Reset file pointer
-    await audio_file.seek(0)
+    if len(content) > MAX_AUDIO_MB * 1024 * 1024:
+        raise HTTPException(status_code=413, detail=f"File too large. Maximum size is {MAX_AUDIO_MB}MB")
 
     # Establish database connection
     conn = connect_to_db()
@@ -437,13 +435,11 @@ async def recognize(
     # Save the uploaded file to a temporary location
     temp_path = None
     try:
-        temp_dir = tempfile.gettempdir()
-        temp_path = os.path.join(temp_dir, audio_file.filename)
-        
-        # Write file content to temporary file
-        with open(temp_path, "wb") as temp_file:
-            content = await audio_file.read()
+        # A unique name, so two uploads with the same file name cannot overwrite each other
+        suffix = os.path.splitext(audio_file.filename)[1]
+        with tempfile.NamedTemporaryFile(delete=False, suffix=suffix) as temp_file:
             temp_file.write(content)
+            temp_path = temp_file.name
 
         results = None
         if mode == "single":
@@ -763,4 +759,6 @@ async def add_song(
 
 if __name__ == "__main__":
     import uvicorn
-    uvicorn.run(app, host="0.0.0.0", port=5000)
+    # 127.0.0.1 keeps the API reachable only from this server. Run a single process:
+    # every extra worker would load Whisper again and start its own fingerprint pool.
+    uvicorn.run(app, host=os.getenv("API_HOST", "127.0.0.1"), port=int(os.getenv("API_PORT", "5000")))

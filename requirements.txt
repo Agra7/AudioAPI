@@ -1,16 +1,7 @@
 fastapi
-gunicorn
 uvicorn
+python-multipart
 psycopg2-binary
 python-dotenv
 librosa
-pyacoustid
-python-multipart
-celery
-redis
-cloudinary
 requests
-python-dotenv
-flask
-flask_cors
-pydub
