@@ -168,15 +168,15 @@ def recognize_multiple_songs_supabase(conn, file_path, segment_duration=20, min_
         hash_lookup[str(db_hash)].append((song_name, float(db_time)))
     
     print(f"  Built lookup table with {len(hash_lookup)} unique hashes")
+    print(f"\n  A song is detected in a segment with a score (fingerprints that match in time) of at least "
+          f"{min_confidence}, or found over the whole video with at least {min_confidence * 2}.")
+    print(f"  Best scores in each segment (✓ = enough to be detected):")
     
     # First pass: collect ALL candidate matches across all segments
     all_candidates = defaultdict(lambda: defaultdict(int))
     segment_peaks = defaultdict(list)  # song -> [(offset, score)], the best offset in each segment
     
     for seg_idx, seg in enumerate(segments):
-        if seg_idx % 5 == 0:
-            print(f"  Processing segment {seg_idx + 1}/{len(segments)}...")
-        
         hash_to_times = segment_map[seg_idx]
         segment_matches = defaultdict(int)
         
@@ -202,9 +202,21 @@ def recognize_multiple_songs_supabase(conn, file_path, segment_duration=20, min_
         for (song, offset), score in segment_matches.items():
             if song not in best_in_segment or score > best_in_segment[song][1]:
                 best_in_segment[song] = (offset, score)
+        segment_scores = []
         for song, (offset, _) in best_in_segment.items():
             score = sum(segment_matches.get((song, round(offset + step / 10, 1)), 0) for step in range(-2, 3))
             segment_peaks[song].append((offset, score))
+            segment_scores.append((score, song))
+
+        # One line per segment: its three best songs, so a song that was missed shows how close it came
+        segment_scores.sort(reverse=True)
+        span = f"{format_time_position(seg['position'])}-{format_time_position(seg['position'] + seg['duration'])}"
+        if segment_scores:
+            mark = "✓" if segment_scores[0][0] >= min_confidence else "✗"
+            best = " | ".join(f"{song[:40]}: {score}" for score, song in segment_scores[:3])
+            print(f"  Seg {seg_idx:3d} {span:>13}  {mark} {best}")
+        else:
+            print(f"  Seg {seg_idx:3d} {span:>13}  ✗ no matching fingerprints")
     
     # Find the offsets of each song. A song that is played again later in the video
     # has a different offset there, so one song can have several.
@@ -212,12 +224,19 @@ def recognize_multiple_songs_supabase(conn, file_path, segment_duration=20, min_
     MIN_GLOBAL_SCORE = min_confidence * 2
     OFFSET_TOLERANCE = 5
     
+    global_scores = []
     for song, offsets in all_candidates.items():
         if offsets:
             best_offset = max(offsets.items(), key=lambda x: x[1])
+            global_scores.append((best_offset[1], song, best_offset[0]))
             if best_offset[1] >= MIN_GLOBAL_SCORE:
                 song_offsets[song].append(best_offset[0])
-                print(f"  ✓ Global consensus for '{song[:40]}': offset {best_offset[0]:.1f}s (score: {best_offset[1]})")
+
+    global_scores.sort(reverse=True)
+    print(f"\n  Best scores over the whole video (✓ = at least {MIN_GLOBAL_SCORE}):")
+    for score, song, offset in global_scores[:5]:
+        mark = "✓" if score >= MIN_GLOBAL_SCORE else "✗"
+        print(f"    {mark} {song[:50]}: {score} (song offset {offset:.1f}s)")
     
     for song, peaks in segment_peaks.items():
         for offset, _ in sorted(peaks, key=lambda x: x[1], reverse=True):
@@ -276,6 +295,8 @@ def recognize_multiple_songs_supabase(conn, file_path, segment_duration=20, min_
         
         if segment_matches:
             (song, offset), match_data = max(segment_matches.items(), key=lambda x: x[1]['score'])
+            if match_data['score'] < min_confidence:
+                print(f"  Seg {seg_idx:2d}: '{song[:40]}' score {match_data['score']}, below {min_confidence}: not counted")
             
             if match_data['score'] >= min_confidence:
                 # Collect all match timestamps for boundary clustering
@@ -382,9 +403,18 @@ def recognize_multiple_songs_supabase(conn, file_path, segment_duration=20, min_
     print(f"  • Raw detections:         {len(detected_songs)}")
     print(f"  • After merging:          {len(merged)}")
     
-    if len(merged) == 0:
+    if merged:
+        print(f"\n🎵 Detected songs:")
+        for song in merged:
+            print(f"  {format_time_position(song['start_time'])} - {format_time_position(song['end_time'])}  "
+                  f"{song['song']}  (confidence {song['confidence']})")
+    else:
         print("\n⚠️  WARNING: No songs detected above confidence threshold")
         print(f"   Try lowering min_confidence (current: {min_confidence})")
+        if global_scores:
+            score, song, _ = global_scores[0]
+            print(f"   Closest: '{song}' with a score of {score} over the whole video "
+                  f"(needs {MIN_GLOBAL_SCORE}, or {min_confidence} in one segment)")
     
     return merged
 
@@ -628,7 +658,8 @@ def lyrics_search(title: str, artist: str = "", duration: Optional[float] = None
 async def add_song(
     audio_file: UploadFile = File(..., description="Audio file to add to database"),
     song_title: str = Form(..., description="Title of the song"),
-    artist: str = Form(default="", description="Artist name (optional)"),
+    artist: str = Form(default="", description="Artist (singer) name (optional)"),
+    composer: str = Form(default="", description="Composer name(s) (optional)"),
     lyrics: str = Form(default="", description="Reference lyrics (optional)"),
     synced_lyrics: str = Form(default="", description="Lyrics with timestamps in LRC format (optional)"),
     language: str = Form(default="", description="Lyrics language, e.g. id / en / ja; guessed when empty"),
@@ -696,8 +727,8 @@ async def add_song(
             (
                 song_id,                    # szsongid
                 full_title,                 # szsongtitle
-                artist if artist else '',   # szcomposerid
-                '',                         # szperformerid (empty)
+                composer.strip(),           # szcomposerid
+                artist,                     # szperformerid (the singer)
                 True,                       # bactive (set to True/active)
                 'system',                   # szcreatedby
                 current_date,               # dtmcreated
