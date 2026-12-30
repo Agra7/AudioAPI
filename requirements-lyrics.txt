@@ -1,4 +1,4 @@
-# Optional: needed only for lyric detection and dialogue removal.
+# Optional: needed only for lyric detection, dialogue removal and music detection.
 #   pip install -r requirements-lyrics.txt
 # Server without an NVIDIA GPU (Windows or Linux): install the smaller CPU build of
 # PyTorch first, then this file; pip keeps the torch that is already installed:
@@ -10,3 +10,4 @@ torchaudio==2.8.0
 demucs==4.1.0
 faster-whisper==1.2.1
 rapidfuzz==3.14.7
+panns-inference==0.1.1

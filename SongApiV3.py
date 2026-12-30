@@ -20,6 +20,7 @@ load_dotenv()
 from SearchMultipleSongCloud import connect_to_db, recognize_from_supabase, format_time_position
 from lyrics import find_duplicate_song, guess_language, insert_lyrics, search_lyrics
 import lyric_detection
+import music_detection
 
 app = FastAPI(title="Song Recognition API", description="API for recognizing songs from audio files")
 
@@ -34,14 +35,30 @@ MAX_AUDIO_MB = int(os.getenv("MAX_AUDIO_MB", "500"))
 # many, so keep (queue workers x this) at or below the server's vCPU count.
 FINGERPRINT_PROCESSES = int(os.getenv("FINGERPRINT_PROCESSES", "4"))
 
+# A song whose fingerprints match below min_confidence but far better than any other song's is
+# "Uncertain": shown for review instead of left out. Measured on the test videos (music-detect-pilot):
+# random songs scored at most 23 in a segment and at most 1.7x the next song; a radio song under
+# cooking noise scored 24, 3x the next song.
+UNCERTAIN_MIN_SCORE = 15
+UNCERTAIN_LEAD = 2.5           # times the score of the next best song in that segment
+UNCERTAIN_PAIR_SCORE = 20      # or two segments in a row agree on the song's offset, together this much
+UNCERTAIN_OFFSET_TOLERANCE = 0.5
+
 # Response models
 class SingleSongResult(BaseModel):
     song: str
     position: str
     confidence: float
 
+class UncertainResult(BaseModel):
+    song: str
+    position: str
+    confidence: float   # the score, below min_confidence
+    runner_up: float    # the next best song's score in the same segment
+
 class RecognitionResponse(BaseModel):
     results: List[SingleSongResult]
+    uncertain: List[UncertainResult] = []
 
 class HealthResponse(BaseModel):
     status: str
@@ -65,9 +82,11 @@ def recognize_single_song_supabase(conn, file_path, min_confidence=5):
         "confidence": float(confidence),
     }
 
-def recognize_multiple_songs_supabase(conn, file_path, segment_duration=20, min_confidence=10, overlap=5):
+def recognize_multiple_songs_supabase(conn, file_path, segment_duration=20, min_confidence=10, overlap=5,
+                                      uncertain_out=None):
     """
     Optimized for Supabase with memory-efficient processing and multiprocessing.
+    Uncertain songs (see UNCERTAIN_MIN_SCORE) are added to uncertain_out when a list is given.
     """
     import librosa
     import time
@@ -175,6 +194,7 @@ def recognize_multiple_songs_supabase(conn, file_path, segment_duration=20, min_
     # First pass: collect ALL candidate matches across all segments
     all_candidates = defaultdict(lambda: defaultdict(int))
     segment_peaks = defaultdict(list)  # song -> [(offset, score)], the best offset in each segment
+    segment_best = []  # per segment: [(score, song, offset)], best first, for the uncertain songs
     
     for seg_idx, seg in enumerate(segments):
         hash_to_times = segment_map[seg_idx]
@@ -206,14 +226,15 @@ def recognize_multiple_songs_supabase(conn, file_path, segment_duration=20, min_
         for song, (offset, _) in best_in_segment.items():
             score = sum(segment_matches.get((song, round(offset + step / 10, 1)), 0) for step in range(-2, 3))
             segment_peaks[song].append((offset, score))
-            segment_scores.append((score, song))
+            segment_scores.append((score, song, offset))
 
         # One line per segment: its three best songs, so a song that was missed shows how close it came
         segment_scores.sort(reverse=True)
+        segment_best.append(segment_scores[:3])
         span = f"{format_time_position(seg['position'])}-{format_time_position(seg['position'] + seg['duration'])}"
         if segment_scores:
             mark = "✓" if segment_scores[0][0] >= min_confidence else "✗"
-            best = " | ".join(f"{song[:40]}: {score}" for score, song in segment_scores[:3])
+            best = " | ".join(f"{song[:40]}: {score}" for score, song, _ in segment_scores[:3])
             print(f"  Seg {seg_idx:3d} {span:>13}  {mark} {best}")
         else:
             print(f"  Seg {seg_idx:3d} {span:>13}  ✗ no matching fingerprints")
@@ -393,6 +414,10 @@ def recognize_multiple_songs_supabase(conn, file_path, segment_duration=20, min_
             else:
                 merged.append(song)
     
+    uncertain = find_uncertain_songs(segments, segment_best, segment_map, hash_lookup, merged, min_confidence)
+    if uncertain_out is not None:
+        uncertain_out.extend(uncertain)
+
     total_time = time.time() - start_time
     
     print(f"\n📊 Performance Summary:")
@@ -415,8 +440,70 @@ def recognize_multiple_songs_supabase(conn, file_path, segment_duration=20, min_
             score, song, _ = global_scores[0]
             print(f"   Closest: '{song}' with a score of {score} over the whole video "
                   f"(needs {MIN_GLOBAL_SCORE}, or {min_confidence} in one segment)")
+    if uncertain:
+        print(f"\n❔ Uncertain (below {min_confidence}, but far ahead of other songs; shown for review):")
+        for song in uncertain:
+            print(f"  {format_time_position(song['start_time'])} - {format_time_position(song['end_time'])}  "
+                  f"{song['song']}  (score {song['confidence']}, next song {song['runner_up']})")
     
     return merged
+
+
+def find_uncertain_songs(segments, segment_best, segment_map, hash_lookup, detected, min_confidence):
+    """
+    Songs below min_confidence that stand out in segments no detected song covers: the best song of a
+    segment with UNCERTAIN_MIN_SCORE and UNCERTAIN_LEAD times the next song's score, or a song that two
+    segments in a row find at the same offset (random matches do not agree on an offset).
+    """
+    def covered(seg):
+        start, end = seg['position'], seg['position'] + seg['duration']
+        inside = sum(max(0, min(end, d['end_time']) - max(start, d['start_time'])) for d in detected)
+        return inside > seg['duration'] / 2
+
+    free = [i for i, seg in enumerate(segments) if not covered(seg) and segment_best[i]]
+    found = {}  # segment index -> (song, offset, score, runner_up)
+    for i in free:
+        best = segment_best[i]
+        score, song, offset = best[0]
+        runner_up = best[1][0] if len(best) > 1 else 0
+        if score < min_confidence and score >= UNCERTAIN_MIN_SCORE and score >= UNCERTAIN_LEAD * max(runner_up, 1):
+            found[i] = (song, offset, score, runner_up)
+    for i in free:
+        if i + 1 not in free:
+            continue
+        for score, song, offset in segment_best[i]:
+            for next_score, next_song, next_offset in segment_best[i + 1]:
+                same = next_song == song and abs(next_offset - offset) <= UNCERTAIN_OFFSET_TOLERANCE
+                if same and score + next_score >= UNCERTAIN_PAIR_SCORE and max(score, next_score) < min_confidence:
+                    for j, s in ((i, score), (i + 1, next_score)):
+                        if j not in found or found[j][2] < s:
+                            others = [b[0] for b in segment_best[j] if b[1] != song]
+                            found[j] = (song, offset, s, others[0] if others else 0)
+
+    uncertain = []
+    for i in sorted(found):
+        song, offset, score, runner_up = found[i]
+        seg = segments[i]
+        # When the song is heard: its matching fingerprints at this offset
+        times = [qt for hash_str, query_times in segment_map[i].items() for qt in query_times
+                 for name, db_time in hash_lookup.get(hash_str, ())
+                 if name == song and abs(db_time - qt - seg['position'] - offset) <= 0.2]
+        start = seg['position'] + (min(times) if times else 0)
+        end = seg['position'] + (max(times) if times else seg['duration'])
+        last = uncertain[-1] if uncertain else None
+        if last and last['song'] == song and abs(last['offset'] - offset) <= 1 and start <= last['end_time'] + segment_gap(segments):
+            last['end_time'] = round(max(last['end_time'], end), 1)
+            if score > last['confidence']:
+                last['confidence'], last['runner_up'] = score, runner_up
+        else:
+            uncertain.append({'song': song, 'start_time': round(start, 1), 'end_time': round(end, 1),
+                              'offset': offset, 'confidence': score, 'runner_up': runner_up})
+    return uncertain
+
+
+def segment_gap(segments):
+    """How far apart two uncertain parts of one playback can be: about one segment."""
+    return segments[0]['duration'] if segments else 30
 
 
 # Helper function for multiprocessing (must be at module level)
@@ -472,6 +559,7 @@ async def recognize(
             temp_path = temp_file.name
 
         results = None
+        uncertain = []
         if mode == "single":
             result = recognize_single_song_supabase(conn, temp_path, min_confidence=min_confidence/20)
             if result:
@@ -491,7 +579,8 @@ async def recognize(
                 temp_path,
                 segment_duration=segment_duration,
                 min_confidence=min_confidence,
-                overlap=overlap
+                overlap=overlap,
+                uncertain_out=uncertain
             )
             
         else:
@@ -520,7 +609,12 @@ async def recognize(
                         "confidence": res.get("confidence")
                     })
         
-        return RecognitionResponse(results=formatted_results)
+        return RecognitionResponse(results=formatted_results, uncertain=[{
+            "song": song["song"],
+            "position": f"{format_time_position(song['start_time'])} - {format_time_position(song['end_time'])}",
+            "confidence": song["confidence"],
+            "runner_up": song["runner_up"],
+        } for song in uncertain])
 
     except HTTPException:
         raise
@@ -567,6 +661,22 @@ def remove_dialog(audio_file: UploadFile = File(..., description="Audio file wit
     finally:
         os.remove(temp_path)
     return FileResponse(music_path, media_type="audio/mpeg", background=BackgroundTask(os.remove, music_path))
+
+@app.post("/detect_music")
+def detect_music(audio_file: UploadFile = File(..., description="Audio file to look for music in")):
+    """The parts of the audio with music, whether or not the song is known: [{start, end, score}] in seconds."""
+    temp_path = save_upload(audio_file)
+    try:
+        return {"threshold": music_detection.THRESHOLD, "segments": music_detection.detect_music(temp_path)}
+    except music_detection.MusicDetectionUnavailable as e:
+        raise HTTPException(status_code=503, detail=str(e))
+    except Exception as e:
+        import traceback
+        traceback.print_exc()
+        raise HTTPException(status_code=500, detail=str(e))
+    finally:
+        os.remove(temp_path)
+
 
 @app.post("/recognize_lyrics")
 def recognize_lyrics(
@@ -634,6 +744,7 @@ async def root():
             "/recognize": "POST - Upload audio file for song recognition",
             "/recognize_lyrics": "POST - Recognize songs by their sung lyrics",
             "/remove_dialog": "POST - Return the music of an audio file without the dialogue (MP3)",
+            "/detect_music": "POST - Find the parts of an audio file with music, known songs or not",
             "/add_song": "POST - Add a song (and optionally its lyrics) to the database",
             "/lyrics/search": "GET - Search reference lyrics by title and artist",
             "/health": "GET - Check API health status",
